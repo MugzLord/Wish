@@ -4,7 +4,7 @@
 
 import os, re, json, sqlite3, asyncio, random, urllib.parse, html
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Tuple, List, Dict
+from typing import Optional, Tuple, List, Dict, Literal
 
 import aiohttp
 import discord
@@ -206,6 +206,34 @@ def get_giveaway_shops(gid: int) -> List[str]:
     r = get_rules().get(f"shops:{gid}", "")
     return [x for x in r.split(",") if x]
 
+# ---- Giveaway type (stored in rules as `type:<gid>`) ----
+# weekly: win limits apply, and winning uses up the member's win
+# daily:  no win limit, and winning doesn't affect weekly giveaways
+def set_giveaway_type(gid: int, kind: str):
+    set_rule(f"type:{gid}", kind)
+
+def get_giveaway_type(gid: int) -> str:
+    return get_rules().get(f"type:{gid}", "weekly")
+
+def win_blocked(conn, discord_id: int, kind: str) -> bool:
+    """True if a past weekly win stops this member from winning."""
+    if kind == "daily":
+        return False
+    row = conn.execute("SELECT last_win_at FROM Participants WHERE discord_id=?", (str(discord_id),)).fetchone()
+    if not row or not row[0]:
+        return False
+    if ONE_WIN_ONLY:
+        return True
+    if WIN_COOLDOWN_DAYS <= 0:
+        return False
+    try:
+        last = datetime.fromisoformat(row[0].replace("Z", "+00:00"))
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    return last > datetime.now(timezone.utc) - timedelta(days=WIN_COOLDOWN_DAYS)
+
 # ---- New: explicit helpers to avoid name collision & prefer rules ----
 def get_giveaway_shops_from_rules(gid: int) -> List[str]:
     r = get_rules().get(f"shops:{gid}", "")
@@ -322,6 +350,7 @@ async def auto_adopt_open_posts():
         gid = giveaway_insert(ch.id, prize, json.dumps({"shops": shop_ids}), winners_n, end_at_utc.isoformat(), bot.user.id)
         giveaway_set_message(gid, msg.id)
         set_giveaway_shops(gid, shop_ids)
+        set_giveaway_type(gid, "daily" if "**Type:** Daily" in desc else "weekly")
 
         # Reattach the button
         view = EnterButton(gid, disabled=False, timeout=None)
@@ -779,6 +808,10 @@ def parse_duration_to_seconds(s: str) -> int:
     return n * mult
 
 class WishSingle(ui.Modal, title="Create WISH Giveaway"):
+    def __init__(self, kind: str = "weekly"):
+        super().__init__(title=f"Create {kind.title()} WISH Giveaway")
+        self.kind = kind
+
     duration = ui.TextInput(label="Duration", placeholder="30m, 24h, 3d, 1w", required=True)
     winners  = ui.TextInput(label="Number of Winners", placeholder="1", required=True, max_length=4)
     prize    = ui.TextInput(label="Prize", placeholder="Text or URL", required=True)
@@ -827,12 +860,14 @@ class WishSingle(ui.Modal, title="Create WISH Giveaway"):
 
         # save shops for this giveaway (used by per-shop draw)
         set_giveaway_shops(gid, unique_ids)
+        set_giveaway_type(gid, self.kind)
 
         end_rel = discord.utils.format_dt(end_at_utc, style='R')
         creators_txt = ", ".join(creator_clicks) if creator_clicks else "—"
         host_mention = interaction.user.mention
 
         desc = (
+            f"**Type:** {self.kind.title()}\n"
             f"**Host:** {host_mention}\n"
             f"**Prize:** {format_prize_text(prize)}\n"
             f"**Winners:** {winners_n}\n"
@@ -853,10 +888,12 @@ class WishSingle(ui.Modal, title="Create WISH Giveaway"):
             await interaction.followup.send(f"Couldn’t post the giveaway: {e}", ephemeral=True)
 
 @tree.command(name="wish", description="Create a WISH giveaway (admin only).")
-async def wish_cmd(interaction: discord.Interaction):
+@app_commands.describe(giveaway_type="weekly = win limit applies, daily = anyone can win again")
+@app_commands.rename(giveaway_type="type")
+async def wish_cmd(interaction: discord.Interaction, giveaway_type: Literal["daily", "weekly"]):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("Admins only.", ephemeral=True)
-    await interaction.response.send_modal(WishSingle())
+    await interaction.response.send_modal(WishSingle(giveaway_type))
 
 # =========================
 # Reroll
@@ -985,20 +1022,14 @@ async def reroll_cmd(interaction: discord.Interaction, giveaway_id: int, count: 
     if not pool:
         return await interaction.response.send_message("No remaining entrants to reroll from.", ephemeral=True)
 
-    if ONE_WIN_ONLY:
-        with db() as conn:
-            pool = [
-                u for u in pool
-                if not (conn.execute(
-                    "SELECT last_win_at FROM Participants WHERE discord_id=?",
-                    (str(u),)
-                ).fetchone() or [None])[0]
-            ]
-        if not pool:
-            return await interaction.response.send_message(
-                "No eligible entrants left to reroll (lifetime one-win is enabled).",
-                ephemeral=True
-            )
+    kind = get_giveaway_type(giveaway_id)
+    with db() as conn:
+        pool = [u for u in pool if not win_blocked(conn, u, kind)]
+    if not pool:
+        return await interaction.response.send_message(
+            "No eligible entrants left to reroll (everyone left has already won a weekly giveaway).",
+            ephemeral=True
+        )
 
     random.shuffle(pool)
     picks = pool[:max(1, int(count))]
@@ -1042,7 +1073,8 @@ async def reroll_cmd(interaction: discord.Interaction, giveaway_id: int, count: 
         return await interaction.followup.send(f"Couldn't post the reroll: {e}", ephemeral=True)
 
     for uid in picks:
-        set_winner(uid)
+        if kind == "weekly":
+            set_winner(uid)
         add_giveaway_winner(giveaway_id, uid)
 
     await interaction.followup.send(f"Rerolled ✅ Picked {len(picks)} new winner(s).", ephemeral=True)
@@ -1139,6 +1171,7 @@ async def giveaway_watcher():
             # -------- pick winners (one per shop if shops were supplied) --------
             entries = giveaway_entry_user_ids(gid)
             winners_n = max(1, int(winners))
+            kind = get_giveaway_type(gid)
 
             picks: List[Tuple[int, Optional[str]]] = []   # (uid, matched_pid)
             picked_users: set[int] = set()
@@ -1162,21 +1195,8 @@ async def giveaway_watcher():
                             for uid in pool:
                                 if uid in picked_users:
                                     continue
-                                row = conn.execute(
-                                    "SELECT last_win_at FROM Participants WHERE discord_id=?",
-                                    (str(uid),)
-                                ).fetchone()
-
-                                if ONE_WIN_ONLY:
-                                    if row and row[0]:
-                                        continue
-                                elif WIN_COOLDOWN_DAYS > 0 and row and row[0]:
-                                    try:
-                                        lw = datetime.fromisoformat(row[0].replace("Z","")).replace(tzinfo=timezone.utc)
-                                    except Exception:
-                                        lw = datetime.now(timezone.utc) - timedelta(days=9999)
-                                    if lw > datetime.now(timezone.utc) - timedelta(days=WIN_COOLDOWN_DAYS):
-                                        continue
+                                if win_blocked(conn, uid, kind):
+                                    continue
 
                                 candidates.append(uid)
 
@@ -1208,21 +1228,8 @@ async def giveaway_watcher():
                             remaining = [u for u in pool if u not in picked_users]
                             random.shuffle(remaining)
                             for uid in remaining:
-                                row = conn.execute(
-                                    "SELECT last_win_at FROM Participants WHERE discord_id=?",
-                                    (str(uid),)
-                                ).fetchone()
-                
-                                if ONE_WIN_ONLY:
-                                    if row and row[0]:
-                                        continue
-                                elif WIN_COOLDOWN_DAYS > 0 and row and row[0]:
-                                    try:
-                                        lw = datetime.fromisoformat(row[0].replace("Z","")).replace(tzinfo=timezone.utc)
-                                    except Exception:
-                                        lw = datetime.now(timezone.utc) - timedelta(days=9999)
-                                    if lw > datetime.now(timezone.utc) - timedelta(days=WIN_COOLDOWN_DAYS):
-                                        continue
+                                if win_blocked(conn, uid, kind):
+                                    continue
                 
                                 pid_list = giveaway_entry_raw_products(gid, uid)
                                 picks.append((uid, pid_list[0] if pid_list else None))
@@ -1276,7 +1283,8 @@ async def giveaway_watcher():
 
             if posted:
                 for uid, _pid in picks:
-                    set_winner(uid)
+                    if kind == "weekly":
+                        set_winner(uid)
                     add_giveaway_winner(gid, uid)
                 giveaway_mark_done(gid)
             else:
