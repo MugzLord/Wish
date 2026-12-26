@@ -142,6 +142,10 @@ def init_db():
         );""")
         for k, v in [("mode","NONE"), ("threshold","10"), ("min_total","10"), ("map_json","{}")]:
             conn.execute("INSERT OR IGNORE INTO rules(key,value) VALUES(?,?)", (k, v))
+        # older versions could cache an advert's shop as the product's creator: clear that once
+        if not conn.execute("SELECT 1 FROM rules WHERE key='cache_v2'").fetchone():
+            conn.execute("DELETE FROM cache_products;")
+            conn.execute("INSERT INTO rules(key,value) VALUES('cache_v2','1')")
 
 DB_INITIALISED = False
 
@@ -416,6 +420,7 @@ def purge_bad_cache_rows():
 DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
 }
 PROFILE_CANDIDATES = [
     "https://www.imvu.com/catalog/web_profile.php?user={username}",
@@ -428,6 +433,61 @@ WISHLIST_CANDIDATES = [
 ]
 PRODUCT_LINK_RX = re.compile(r'/shop/product(?:\.php\?products_id=|/)(\d+)', re.I)
 MANUFACTURER_RX = re.compile(r'manufacturers?_id(?:=|["\': ]*)(\d+)', re.I)
+
+# IMVU pages carry a rotating "Shoutout" advert that links to some other shop, so never take
+# just any manufacturers_id: only the link next to "By" / "More items from" is the real creator.
+_GAP = r'(?:\s|&nbsp;|</?(?!a\b)[a-z][^>]*>)*'
+CREATOR_LINK_RXS = [
+    re.compile(lead + _GAP + r'<a\b[^>]*manufacturers_id=(\d+)[^>]*>\s*([^<]*?)\s*</a>', re.I)
+    for lead in (r'\bby\b', r'More items from\b')
+]
+SHOP_HEADING_RX = re.compile(r'Products by\b' + _GAP + r'(?:<a\b[^>]*>\s*)?([^<]+?)\s*<', re.I)
+
+def creator_from_product_html(page: str) -> Tuple[Optional[str], Optional[str]]:
+    """(shop id, shop name) of a product page."""
+    for rx in CREATOR_LINK_RXS:
+        m = rx.search(page or "")
+        if m:
+            return m.group(1), (html.unescape(m.group(2)).strip() or None)
+    return None, None
+
+def shop_from_search_html(page: str, cid: str) -> Tuple[Optional[str], bool]:
+    """(shop name, has products) of a shop page."""
+    has_products = False
+    name = None
+    for m in CREATOR_LINK_RXS[0].finditer(page or ""):
+        if m.group(1) == str(cid):
+            has_products = True
+            name = html.unescape(m.group(2)).strip() or None
+            break
+    if not name:
+        for m in SHOP_HEADING_RX.finditer(page or ""):
+            n = html.unescape(m.group(1)).strip()
+            if n.lower() not in ("all creators", "creator"):
+                name = n
+                break
+    return name, has_products
+
+SHOP_INPUT_RX = re.compile(r'(manufacturers_id=|products_id=|/product/)?(\d{5,})', re.I)
+
+async def resolve_shop(session: aiohttp.ClientSession, num: str, hint: str = "") -> Tuple[str, Optional[str], str]:
+    """Turn a shop ID or a product ID into (shop id, name, status): ok / missing / unreachable."""
+    shop_page = product_page = None
+    is_product = "product" in hint.lower()
+    if not is_product:
+        shop_page = await _fetch_html(
+            f"https://www.imvu.com/shop/web_search.php?manufacturers_id={num}", session, min_len=400)
+        if shop_page:
+            name, has_products = shop_from_search_html(shop_page, num)
+            if has_products:
+                return num, name, "ok"
+    if "manufacturers" not in hint.lower():
+        product_page = await _fetch_html(
+            f"https://www.imvu.com/shop/product.php?products_id={num}", session, min_len=400)
+        cid, name = creator_from_product_html(product_page or "")
+        if cid:
+            return cid, name, "ok"
+    return num, None, "missing" if (shop_page or product_page) else "unreachable"
 
 def _product_ids_from_html(html: str) -> List[str]:
     ids = [m.group(1) for m in PRODUCT_LINK_RX.finditer(html)]
@@ -471,17 +531,16 @@ async def product_creator_id(session: aiohttp.ClientSession, product_id: str, se
         return cached
 
     urls = [
-        f"https://www.imvu.com/shop/product/{product_id}",
         f"https://www.imvu.com/shop/product.php?products_id={product_id}",
+        f"https://www.imvu.com/shop/product/{product_id}",
     ]
     async with sem:
         for url in urls:
             htmlp = await _fetch_html(url, session)
             if not htmlp:
                 continue
-            m = MANUFACTURER_RX.search(htmlp)
-            if m:
-                cid = m.group(1)
+            cid, _name = creator_from_product_html(htmlp)
+            if cid:
                 cache_put(product_id, cid)   # cache only on success
                 return cid
     # do NOT cache failures
@@ -852,20 +911,29 @@ class WishSingle(ui.Modal, title="Create WISH Giveaway"):
         await interaction.response.defer()
 
         # resolve shops (IDs -> display name), also collect clickable links
-        ids = re.findall(r'(\d{5,})', str(self.shops or ""))
-        unique_ids = list(dict.fromkeys(ids))
-        creator_names: List[str] = []
+        wanted = list(dict.fromkeys((n, h or "") for h, n in SHOP_INPUT_RX.findall(str(self.shops or ""))))
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=20, connect=10), headers=DEFAULT_HEADERS
+        ) as session:
+            found = await asyncio.gather(*[resolve_shop(session, n, h) for n, h in wanted])
+
+        missing = [n for (n, _h), (_c, _nm, st) in zip(wanted, found) if st == "missing"]
+        if missing:
+            return await interaction.followup.send(
+                f"Giveaway **not** posted. IMVU has no active shop or product with ID: **{', '.join(missing)}**.\n"
+                "Open the shop on IMVU and paste its link (it contains `manufacturers_id=`), "
+                "or paste a link to any product from that shop.",
+                ephemeral=True
+            )
+        unreachable = [n for (n, _h), (_c, _nm, st) in zip(wanted, found) if st == "unreachable"]
+
+        unique_ids: List[str] = []
         creator_clicks: List[str] = []
-        for cid in unique_ids:
-            add_creator(cid, None)
-            name = None
-            try:
-                name = await asyncio.wait_for(fetch_creator_name(cid), timeout=4.0)
-            except Exception:
-                name = None
-            if name:
-                add_creator(cid, name)
-            creator_names.append(name or cid)
+        for cid, name, _st in found:
+            if cid in unique_ids:
+                continue
+            unique_ids.append(cid)
+            add_creator(cid, name)
             creator_clicks.append(shop_masked_link(cid, name or cid))
 
         # daily = 1 winner; weekly = number of unique shops, else what was typed
@@ -905,6 +973,10 @@ class WishSingle(ui.Modal, title="Create WISH Giveaway"):
         try:
             msg = await interaction.channel.send(embed=embed, view=EnterButton(gid))
             giveaway_set_message(gid, msg.id)
+            if unreachable:
+                await interaction.followup.send(
+                    f"⚠️ Posted, but I couldn't reach IMVU to look up: {', '.join(unreachable)}. "
+                    "If IMVU stays unreachable, I can't match winners to shops.", ephemeral=True)
         except Exception as e:
             await interaction.followup.send(f"Couldn’t post the giveaway: {e}", ephemeral=True)
 
