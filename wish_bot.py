@@ -239,6 +239,20 @@ def set_giveaway_type(gid: int, kind: str):
 def get_giveaway_type(gid: int) -> str:
     return get_rules().get(f"type:{gid}", "weekly")
 
+def is_test_prize(prize: str) -> bool:
+    """Giveaways whose prize starts with the word 'test' never use up anyone's weekly win."""
+    return re.match(r"\s*test\b", prize or "", re.I) is not None
+
+def reset_all_giveaways() -> int:
+    """Forget every giveaway, entry and win, and restart numbering at #1. Returns how many were still open."""
+    with db() as conn:
+        still_open = conn.execute("SELECT COUNT(*) FROM giveaways WHERE status IN ('OPEN','DRAWING')").fetchone()[0]
+        for table in ("giveaways", "giveaway_entries", "giveaway_winners", "Participants"):
+            conn.execute(f"DELETE FROM {table}")
+        conn.execute("DELETE FROM rules WHERE key LIKE 'type:%' OR key LIKE 'shops:%'")
+        conn.execute("DELETE FROM sqlite_sequence WHERE name='giveaways'")
+    return still_open
+
 def win_blocked(conn, discord_id: int, kind: str) -> bool:
     """True if a past weekly win stops this member from winning."""
     if kind == "daily":
@@ -957,7 +971,7 @@ class WishSingle(ui.Modal, title="Create WISH Giveaway"):
         host_mention = interaction.user.mention
 
         desc = (
-            f"**Type:** {self.kind.title()}\n"
+            f"**Type:** {self.kind.title()}{' (test, wins don’t count)' if is_test_prize(prize) else ''}\n"
             f"**Host:** {host_mention}\n"
             f"**Prize:** {format_prize_text(prize)}\n"
             f"**Winners:** {winners_n}{winners_note}\n"
@@ -1179,7 +1193,7 @@ async def reroll_cmd(interaction: discord.Interaction, giveaway_id: int, count: 
         return await interaction.followup.send(f"Couldn't post the reroll: {e}", ephemeral=True)
 
     for uid in picks:
-        if kind == "weekly":
+        if kind == "weekly" and not is_test_prize(prize):
             set_winner(uid)
         add_giveaway_winner(giveaway_id, uid)
 
@@ -1415,7 +1429,7 @@ async def giveaway_watcher():
 
             if posted:
                 for uid, _pid in picks:
-                    if kind == "weekly":
+                    if kind == "weekly" and not is_test_prize(prize):
                         set_winner(uid)
                     add_giveaway_winner(gid, uid)
                 giveaway_mark_done(gid)
@@ -1467,6 +1481,16 @@ async def settings_cmd(interaction: discord.Interaction):
         f"Creators: {creators_txt}",
         ephemeral=True
     )
+
+@tree.command(name="reset", description="Admin: delete ALL giveaways, entries and wins, and start again from #1.")
+@app_commands.describe(confirm="This can't be undone, and it cancels any giveaway that is still running")
+async def reset_cmd(interaction: discord.Interaction, confirm: Literal["yes, delete everything"]):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("Admins only.", ephemeral=True)
+    still_open = reset_all_giveaways()
+    note = f" {still_open} running giveaway(s) were cancelled; delete those posts." if still_open else ""
+    await interaction.response.send_message(
+        f"✅ Reset done. All entries and past wins are forgotten, and the next giveaway is #1.{note}", ephemeral=True)
 
 @tree.command(name="sync", description="Admin: re-register slash commands here.")
 async def sync_cmd(interaction: discord.Interaction):
