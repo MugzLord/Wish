@@ -890,7 +890,7 @@ class WishSingle(ui.Modal, title="Create WISH Giveaway"):
         super().__init__(title=f"Create {kind.title()} WISH Giveaway")
         self.kind = kind
         if kind == "daily":
-            self.remove_item(self.winners)  # daily always has exactly 1 winner
+            self.remove_item(self.winners)  # daily = 1 winner per shop, or 1 without shops
 
     duration = ui.TextInput(label="Duration", placeholder="30m, 24h, 3d, 1w", required=True)
     winners  = ui.TextInput(label="Number of Winners", placeholder="1", required=True, max_length=4)
@@ -936,8 +936,8 @@ class WishSingle(ui.Modal, title="Create WISH Giveaway"):
             add_creator(cid, name)
             creator_clicks.append(shop_masked_link(cid, name or cid))
 
-        # daily = 1 winner; weekly = number of unique shops, else what was typed
-        winners_n = len(unique_ids) if unique_ids and self.kind != "daily" else winners_typed
+        # one winner per shop; without shops: daily = 1, weekly = what was typed
+        winners_n = len(unique_ids) if unique_ids else winners_typed
         
         desc_meta = json.dumps({"shops": unique_ids})
 
@@ -1273,8 +1273,6 @@ async def giveaway_watcher():
 
             # CHANGED: resolve shops preferring rules, fallback to embed
             shops = await resolve_giveaway_shops(gid)
-            if kind == "daily":
-                random.shuffle(shops)  # 1 winner for all shops, so don't always favour the first
             sem = asyncio.Semaphore(PRODUCT_CONCURRENCY)
 
             async with aiohttp.ClientSession(
@@ -1350,6 +1348,8 @@ async def giveaway_watcher():
                 f" **Giveaway #{gid} Ended**\n\n"
                 f"**Prize:** {format_prize_text(prize)}\n\n"
                 f"**Winner{'s' if winners_n != 1 else ''}:**\n{mention_line}"
+                + ("\n\n🎁 **Gifters:** press **Gift (name)**, then the **Gift** icon on their profile "
+                   "to open their wishlist." if picks else "")
             )
 
             # profile buttons (one per winner, opens IMVU profile)
