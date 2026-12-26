@@ -30,7 +30,26 @@ def load_env_file(path: str):
 
 load_env_file(os.path.join(BASE_DIR, ".env"))
 
-TOKEN = os.getenv("DISCORD_TOKEN") or ""
+def clean_token(raw: str) -> str:
+    """Undo common paste mistakes: spaces, line breaks, invisible characters, quotes, prefixes."""
+    t = re.sub(r"[^\x21-\x7e]", "", raw or "").strip("\"'`")
+    t = re.sub(r"^DISCORD_TOKEN=", "", t).strip("\"'`")
+    return re.sub(r"^Bot(?=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.)", "", t) if (raw or "").strip(" \"'").startswith("Bot ") else t
+
+def describe_token(t: str) -> str:
+    """Describe the token's shape for the log without revealing it."""
+    dots = t.count(".")
+    if dots == 2 and len(t) >= 50:
+        return f"looks like a bot token ({len(t)} characters, 2 dots)"
+    if t.isdigit():
+        return f"WRONG VALUE: only numbers ({len(t)} digits), this is an Application ID"
+    if re.fullmatch(r"[0-9a-f]{64}", t):
+        return "WRONG VALUE: this is the Public Key"
+    if dots == 0 and len(t) == 32:
+        return "WRONG VALUE: this looks like the OAuth2 Client Secret"
+    return f"WRONG VALUE: {len(t)} characters and {dots} dot(s); a bot token has about 70 characters and 2 dots"
+
+TOKEN = clean_token(os.getenv("DISCORD_TOKEN") or "")
 if not TOKEN:
     raise RuntimeError("Set DISCORD_TOKEN")
 GIVEAWAY_CHANNEL_ID = int(os.getenv("GIVEAWAY_CHANNEL_ID", "0"))
@@ -1483,4 +1502,11 @@ async def on_ready():
 
 
 
-bot.run(TOKEN)
+print(f"[wish] DISCORD_TOKEN {describe_token(TOKEN)}", flush=True)
+try:
+    bot.run(TOKEN)
+except discord.LoginFailure:
+    raise SystemExit(
+        "[wish] Discord rejected DISCORD_TOKEN. If it looks like a bot token above, it was cancelled by a "
+        "later reset: reset it once more, save it here, then press Start."
+    )
