@@ -59,6 +59,7 @@ DB_PATH = os.getenv("DB_PATH") or os.path.join(BASE_DIR, "wish.db")
 PRODUCT_SAMPLE_LIMIT = int(os.getenv("PRODUCT_SAMPLE_LIMIT", "60"))
 PRODUCT_CONCURRENCY = int(os.getenv("PRODUCT_CONCURRENCY", "4"))
 PRODUCT_CACHE_TTL_HOURS = int(os.getenv("PRODUCT_CACHE_TTL_HOURS", "168"))
+WEEKLY_ITEMS = 10  # items the weekly winner gets (members can enter up to 10 products)
 ONE_WIN_ONLY = os.getenv("ONE_WIN_ONLY", "1") == "1"  # 1 = lifetime one win; set to 0 to disable
 STRICT_SHOP_MATCH = os.getenv("STRICT_SHOP_MATCH", "1") == "1"  # 1 = no fallback when shops exist
 
@@ -889,11 +890,8 @@ class WishSingle(ui.Modal, title="Create WISH Giveaway"):
     def __init__(self, kind: str = "weekly"):
         super().__init__(title=f"Create {kind.title()} WISH Giveaway")
         self.kind = kind
-        if kind == "daily":
-            self.remove_item(self.winners)  # daily = 1 winner per shop, or 1 without shops
 
     duration = ui.TextInput(label="Duration", placeholder="30m, 24h, 3d, 1w", required=True)
-    winners  = ui.TextInput(label="Number of Winners", placeholder="1", required=True, max_length=4)
     prize    = ui.TextInput(label="Prize", placeholder="Text or URL", required=True)
     shops    = ui.TextInput(label="Shops (IDs or shop URLs, comma/lines)",
                             style=discord.TextStyle.paragraph, required=False)
@@ -901,7 +899,6 @@ class WishSingle(ui.Modal, title="Create WISH Giveaway"):
     async def on_submit(self, interaction: discord.Interaction):
         try:
             secs = parse_duration_to_seconds(str(self.duration))
-            winners_typed = 1 if self.kind == "daily" else max(1, int(str(self.winners)))
         except Exception as e:
             await interaction.response.send_message(f"Invalid: {e}", ephemeral=True)
             return
@@ -936,8 +933,12 @@ class WishSingle(ui.Modal, title="Create WISH Giveaway"):
             add_creator(cid, name)
             creator_clicks.append(shop_masked_link(cid, name or cid))
 
-        # one winner per shop; without shops: daily = 1, weekly = what was typed
-        winners_n = len(unique_ids) if unique_ids else winners_typed
+        # daily = one winner per shop (1 without shops); weekly = one winner who gets up to 10 items
+        if self.kind == "weekly":
+            winners_n, winners_note = 1, f" (gets {WEEKLY_ITEMS} items)"
+        else:
+            winners_n = max(1, len(unique_ids))
+            winners_note = " (1 per shop)" if unique_ids else ""
         
         desc_meta = json.dumps({"shops": unique_ids})
 
@@ -959,7 +960,7 @@ class WishSingle(ui.Modal, title="Create WISH Giveaway"):
             f"**Type:** {self.kind.title()}\n"
             f"**Host:** {host_mention}\n"
             f"**Prize:** {format_prize_text(prize)}\n"
-            f"**Winners:** {winners_n}\n"
+            f"**Winners:** {winners_n}{winners_note}\n"
             f"**Ends:** {end_rel}\n\n"
             f"**This round we support Shops:** {creators_txt}\n\n"
             f"Hit **Enter Giveaway** button, drop your **IMVU username**, and follow steps\n"
@@ -967,7 +968,8 @@ class WishSingle(ui.Modal, title="Create WISH Giveaway"):
         )
 
         embed = discord.Embed(title="⚡ WISH — Giveaway", description=desc, color=discord.Color.gold())
-        embed.set_footer(text=f"👉 WL missing? You’re done. One per shop, non-negotiable.😎 • Giveaway #{gid}")
+        rule = f"1 winner, {WEEKLY_ITEMS} items" if self.kind == "weekly" else "One per shop"
+        embed.set_footer(text=f"👉 WL missing? You’re done. {rule}, non-negotiable.😎 • Giveaway #{gid}")
         embed.add_field(name="Participants", value="0", inline=True)
 
         try:
@@ -1125,19 +1127,30 @@ async def reroll_cmd(interaction: discord.Interaction, giveaway_id: int, count: 
         )
 
     random.shuffle(pool)
-    picks = pool[:max(1, int(count))]
-
     await interaction.response.defer(ephemeral=True)  # posting can take longer than Discord's 3s limit
 
     # announce & buttons
+    picks: List[int] = []
     rows = []
-    for u in picks:
-        pid = giveaway_entry_product_id(giveaway_id, u)
-        if pid:
-            url = imvu_product_link(pid)
-            rows.append(f"• <@{u}> — <{url}>")
-        else:
-            rows.append(f"• <@{u}>")
+    if kind == "weekly":
+        shops = await resolve_giveaway_shops(giveaway_id)
+        sem = asyncio.Semaphore(PRODUCT_CONCURRENCY)
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=25, connect=10), headers=DEFAULT_HEADERS
+        ) as session:
+            for u in pool:
+                items = await items_from_shops(session, sem, giveaway_entry_raw_products(giveaway_id, u), shops)
+                if items:
+                    picks.append(u)
+                    rows.append(winner_line(u, items))
+                    break
+        if not picks:
+            return await interaction.followup.send("No remaining entrant has an item from the supported shops.", ephemeral=True)
+    else:
+        picks = pool[:max(1, int(count))]
+        for u in picks:
+            pid = giveaway_entry_product_id(giveaway_id, u)
+            rows.append(winner_line(u, [pid] if pid else []))
     lines = "\n".join(rows)
 
     text = (
@@ -1205,6 +1218,22 @@ async def find_pid_for_shop(session: aiohttp.ClientSession, sem: asyncio.Semapho
             return pid
     return None
                                 
+async def items_from_shops(session: aiohttp.ClientSession, sem: asyncio.Semaphore,
+                           pid_list: List[str], shops: List[str]) -> List[str]:
+    """The entered products that belong to the supported shops (all of them if no shops are set)."""
+    if not shops:
+        return pid_list[:WEEKLY_ITEMS]
+    cids = await asyncio.gather(*[product_creator_id(session, pid, sem) for pid in pid_list])
+    return [pid for pid, cid in zip(pid_list, cids) if cid and str(cid) in shops][:WEEKLY_ITEMS]
+
+def winner_line(uid: int, pids: List[str]) -> str:
+    if len(pids) == 1:
+        return f"• <@{uid}> — <{imvu_product_link(pids[0])}>"
+    if not pids:
+        return f"• <@{uid}>"
+    items = "\n".join(f"{i}. <{imvu_product_link(pid)}>" for i, pid in enumerate(pids, 1))
+    return f"• <@{uid}> — **{len(pids)} items:**\n{items}"
+
 def giveaway_entries_with_pid(gid: int) -> List[Tuple[int, Optional[str]]]:
     with db() as conn:
         cur = conn.execute(
@@ -1263,8 +1292,9 @@ async def giveaway_watcher():
 
             # -------- pick winners (one per shop if shops were supplied) --------
             entries = giveaway_entry_user_ids(gid)
-            winners_n = max(1, int(winners))
             kind = get_giveaway_type(gid)
+            winners_n = 1 if kind == "weekly" else max(1, int(winners))
+            weekly_items: Dict[int, List[str]] = {}
 
             picks: List[Tuple[int, Optional[str]]] = []   # (uid, matched_pid)
             picked_users: set[int] = set()
@@ -1279,7 +1309,18 @@ async def giveaway_watcher():
                 timeout=aiohttp.ClientTimeout(total=25, connect=10),
                 headers=DEFAULT_HEADERS
             ) as session:
-                if shops:
+                if kind == "weekly":
+                    # one winner overall: the first eligible member with at least one valid item
+                    with db() as conn:
+                        eligible = [u for u in pool if not win_blocked(conn, u, kind)]
+                    for uid in eligible:
+                        items = await items_from_shops(session, sem, giveaway_entry_raw_products(gid, uid), shops)
+                        if items:
+                            weekly_items[uid] = items
+                            picks.append((uid, items[0]))
+                            break
+
+                elif shops:
                     # try to award one unique user per shop
                     for shop_cid in shops:
                         # build eligible candidates (respect ONE_WIN_ONLY / cooldown)
@@ -1312,7 +1353,7 @@ async def giveaway_watcher():
                                 break
 
                 # Fallback fill if we didn’t reach winners_n
-                if len(picks) < winners_n and pool:
+                if kind != "weekly" and len(picks) < winners_n and pool:
                     # If shops exist AND strict mode is on, do NOT fallback — keep only shop-matched winners
                     if shops and STRICT_SHOP_MATCH:
                         pass  # no fallback; winners remain as matched (possibly zero)
@@ -1337,11 +1378,7 @@ async def giveaway_watcher():
             else:
                 lines = []
                 for uid, pid in picks:
-                    if pid:
-                        url = imvu_product_link(pid)
-                        lines.append(f"• <@{uid}> — <{url}>")
-                    else:
-                        lines.append(f"• <@{uid}>")
+                    lines.append(winner_line(uid, weekly_items.get(uid) or ([pid] if pid else [])))
                 mention_line = "\n".join(lines)
 
             text = (
