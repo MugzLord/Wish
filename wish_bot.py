@@ -14,13 +14,29 @@ from discord.ext import commands, tasks
 # =========================
 # Config / ENV 
 # =========================
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+def load_env_file(path: str):
+    """Read KEY=VALUE lines from a .env file. Real environment variables win."""
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip("\"'"))
+
+load_env_file(os.path.join(BASE_DIR, ".env"))
+
 TOKEN = os.getenv("DISCORD_TOKEN") or ""
 if not TOKEN:
     raise RuntimeError("Set DISCORD_TOKEN")
 GIVEAWAY_CHANNEL_ID = int(os.getenv("GIVEAWAY_CHANNEL_ID", "0"))
 DRAW_HOUR_LOCAL = int(os.getenv("DRAW_HOUR_LOCAL", "18"))
 WIN_COOLDOWN_DAYS = int(os.getenv("WIN_COOLDOWN_DAYS", "7"))
-DB_PATH = os.getenv("DB_PATH", "wish.db")
+DB_PATH = os.getenv("DB_PATH") or os.path.join(BASE_DIR, "wish.db")
 PRODUCT_SAMPLE_LIMIT = int(os.getenv("PRODUCT_SAMPLE_LIMIT", "60"))
 PRODUCT_CONCURRENCY = int(os.getenv("PRODUCT_CONCURRENCY", "4"))
 PRODUCT_CACHE_TTL_HOURS = int(os.getenv("PRODUCT_CACHE_TTL_HOURS", "168"))
@@ -216,9 +232,7 @@ async def get_giveaway_shops_from_embed(gid: int) -> List[str]:
 
     desc = (msg.embeds[0].description or "")
     ids = SHOP_LINK_RX.findall(desc)
-    # fallback: if someone pasted bare CIDs in text
-    if not ids:
-        ids = re.findall(r'\b(\d{5,})\b', desc)
+    # only shop links count: bare numbers here are the end timestamp and host ID
     # uniq, keep order
     return list(dict.fromkeys(ids))
 
@@ -235,6 +249,14 @@ def giveaway_add_entry(gid: int, discord_id: int, uname: str, pid: str):
           INSERT INTO giveaway_entries(giveaway_id, discord_id, imvu_username, wishlist_product_id, created_at)
           VALUES(?,?,?,?, datetime('now'))
         """, (gid, str(discord_id), uname, pid))
+
+def giveaway_is_open(gid: int, message_id: Optional[int] = None) -> bool:
+    """True if still accepting entries (and, if given, the button is on that giveaway's own post)."""
+    with db() as conn:
+        row = conn.execute("SELECT status, end_at, message_id FROM giveaways WHERE id=?", (gid,)).fetchone()
+    if not row or row[0] != "OPEN" or datetime.fromisoformat(row[1]) <= datetime.now(timezone.utc):
+        return False
+    return message_id is None or str(row[2]) == str(message_id)
 
 def giveaway_count_entries(gid: int) -> int:
     with db() as conn:
@@ -277,6 +299,8 @@ async def auto_adopt_open_posts():
             continue
         end_epoch = int(m_end.group(1))
         end_at_utc = datetime.fromtimestamp(end_epoch, tz=timezone.utc)
+        if end_at_utc <= datetime.now(timezone.utc):
+            continue  # already ended: never adopt, or it would be drawn again
 
         # 2) winners
         m_win = WINNERS_LINE_RX.search(desc)
@@ -291,7 +315,7 @@ async def auto_adopt_open_posts():
                 break
 
         # 4) shops (IDs from desc)
-        shop_ids = SHOPS_IN_DESC_RX.findall(desc) or re.findall(r"\b(\d{5,})\b", desc)
+        shop_ids = SHOPS_IN_DESC_RX.findall(desc)
         shop_ids = list(dict.fromkeys(shop_ids))
 
         # Insert row + link to message
@@ -595,9 +619,7 @@ async def get_giveaway_shops_from_embed(gid: int) -> List[str]:
 
     desc = (msg.embeds[0].description or "")
     ids = SHOP_LINK_RX.findall(desc)
-    # fallback: if someone pasted bare CIDs in text
-    if not ids:
-        ids = re.findall(r'\b(\d{5,})\b', desc)
+    # only shop links count: bare numbers here are the end timestamp and host ID
     # uniq, keep order
     return list(dict.fromkeys(ids))
 
@@ -640,6 +662,8 @@ class EnterModal(ui.Modal, title="⚡ WISH — Enter Giveaway"):
 
     async def on_submit(self, interaction: discord.Interaction):
         gid = self.gid
+        if not giveaway_is_open(gid):
+            return await interaction.response.send_message("This giveaway has ended.", ephemeral=True)
         uname = normalize_username(str(self.imvu_username))
         ids   = parse_product_ids(str(self.product_ids), limit=10)
 
@@ -710,7 +734,7 @@ class EnterButton(ui.View):
 
     @ui.button(label="Enter Giveaway", style=discord.ButtonStyle.primary, custom_id="wish:enter_btn")
     async def enter_btn(self, interaction: discord.Interaction, button: ui.Button):
-        await interaction.response.send_modal(EnterModal(self.gid))
+        pass  # handled in on_interaction, so each click is answered exactly once
 
 
 async def update_giveaway_counter_embed(giveaway_id: int):
@@ -819,7 +843,7 @@ class WishSingle(ui.Modal, title="Create WISH Giveaway"):
         )
 
         embed = discord.Embed(title="⚡ WISH — Giveaway", description=desc, color=discord.Color.gold())
-        embed.set_footer(text="👉 WL missing? You’re done. One per shop, non-negotiable.😎")
+        embed.set_footer(text=f"👉 WL missing? You’re done. One per shop, non-negotiable.😎 • Giveaway #{gid}")
         embed.add_field(name="Participants", value="0", inline=True)
 
         try:
@@ -979,6 +1003,8 @@ async def reroll_cmd(interaction: discord.Interaction, giveaway_id: int, count: 
     random.shuffle(pool)
     picks = pool[:max(1, int(count))]
 
+    await interaction.response.defer(ephemeral=True)  # posting can take longer than Discord's 3s limit
+
     # announce & buttons
     rows = []
     for u in picks:
@@ -1012,14 +1038,14 @@ async def reroll_cmd(interaction: discord.Interaction, giveaway_id: int, count: 
     view_to_send = view if len(view.children) > 0 else None
     try:
         await channel.send(text, view=view_to_send)
-    except Exception:
-        pass
+    except Exception as e:
+        return await interaction.followup.send(f"Couldn't post the reroll: {e}", ephemeral=True)
 
     for uid in picks:
         set_winner(uid)
         add_giveaway_winner(giveaway_id, uid)
 
-    await interaction.response.send_message(f"Rerolled ✅ Picked {len(picks)} new winner(s).", ephemeral=True)
+    await interaction.followup.send(f"Rerolled ✅ Picked {len(picks)} new winner(s).", ephemeral=True)
 
 # Return the first product ID a user submitted for this giveaway (if any)
 def giveaway_entry_product_id(gid: int, discord_id: int) -> Optional[str]:
@@ -1219,7 +1245,7 @@ async def giveaway_watcher():
                 mention_line = "\n".join(lines)
 
             text = (
-                " **Giveaway Ended**\n\n"
+                f" **Giveaway #{gid} Ended**\n\n"
                 f"**Prize:** {format_prize_text(prize)}\n\n"
                 f"**Winner{'s' if winners_n != 1 else ''}:**\n{mention_line}"
             )
@@ -1361,6 +1387,8 @@ async def on_interaction(interaction: discord.Interaction):
     try:
         if cid.startswith("wish:enter:"):
             gid = int(cid.split(":")[-1])
+            if not giveaway_is_open(gid, interaction.message.id):
+                return await interaction.response.send_message("This giveaway has ended.", ephemeral=True)
             return await interaction.response.send_modal(EnterModal(gid))
 
         if cid == "wish:enter_btn":
@@ -1369,6 +1397,8 @@ async def on_interaction(interaction: discord.Interaction):
                     "SELECT id FROM giveaways WHERE message_id=? LIMIT 1",
                     (str(interaction.message.id),)
                 ).fetchone()
+            if row and not giveaway_is_open(int(row[0])):
+                return await interaction.response.send_message("This giveaway has ended.", ephemeral=True)
             if row:
                 return await interaction.response.send_modal(EnterModal(int(row[0])))
             else:
@@ -1383,8 +1413,15 @@ async def on_interaction(interaction: discord.Interaction):
             pass
 
 
+STARTED = False
+
 @bot.event
 async def on_ready():
+    # Discord fires on_ready again after reconnects; run the setup only once
+    global STARTED
+    if STARTED:
+        return
+    STARTED = True
     ensure_db()
     print(f"[wish] DB_PATH={DB_PATH}")
     # try auto-adopt
