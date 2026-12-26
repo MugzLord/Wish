@@ -811,6 +811,8 @@ class WishSingle(ui.Modal, title="Create WISH Giveaway"):
     def __init__(self, kind: str = "weekly"):
         super().__init__(title=f"Create {kind.title()} WISH Giveaway")
         self.kind = kind
+        if kind == "daily":
+            self.remove_item(self.winners)  # daily always has exactly 1 winner
 
     duration = ui.TextInput(label="Duration", placeholder="30m, 24h, 3d, 1w", required=True)
     winners  = ui.TextInput(label="Number of Winners", placeholder="1", required=True, max_length=4)
@@ -821,7 +823,7 @@ class WishSingle(ui.Modal, title="Create WISH Giveaway"):
     async def on_submit(self, interaction: discord.Interaction):
         try:
             secs = parse_duration_to_seconds(str(self.duration))
-            winners_typed = max(1, int(str(self.winners)))
+            winners_typed = 1 if self.kind == "daily" else max(1, int(str(self.winners)))
         except Exception as e:
             await interaction.response.send_message(f"Invalid: {e}", ephemeral=True)
             return
@@ -847,8 +849,8 @@ class WishSingle(ui.Modal, title="Create WISH Giveaway"):
             creator_names.append(name or cid)
             creator_clicks.append(shop_masked_link(cid, name or cid))
 
-        # winners = number of unique shops; else what was typed
-        winners_n = len(unique_ids) if unique_ids else winners_typed
+        # daily = 1 winner; weekly = number of unique shops, else what was typed
+        winners_n = len(unique_ids) if unique_ids and self.kind != "daily" else winners_typed
         
         desc_meta = json.dumps({"shops": unique_ids})
 
@@ -1180,6 +1182,8 @@ async def giveaway_watcher():
 
             # CHANGED: resolve shops preferring rules, fallback to embed
             shops = await resolve_giveaway_shops(gid)
+            if kind == "daily":
+                random.shuffle(shops)  # 1 winner for all shops, so don't always favour the first
             sem = asyncio.Semaphore(PRODUCT_CONCURRENCY)
 
             async with aiohttp.ClientSession(
